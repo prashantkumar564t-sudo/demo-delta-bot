@@ -14,6 +14,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 
 AUDIT_CSV_COLUMNS = [
     "timestamp_ist",
+    "sleeve_id",
     "mode",
     "spot_price",
     "ce_symbol",
@@ -50,8 +51,9 @@ def build_demo_audit_row(
     proxy_bytes_used: int,
     status: str,
     timestamp_ist: str | None = None,
+    sleeve_id: str = "S2",
 ) -> dict[str, Any]:
-    """Build a structured 18-column audit row from execute_smart_strangle() output or failure."""
+    """Build a structured 19-column audit row from execute_smart_strangle() output or failure."""
     rep = report or {}
     ce = rep.get("ce") or {}
     pe = rep.get("pe") or {}
@@ -65,6 +67,7 @@ def build_demo_audit_row(
 
     return {
         "timestamp_ist": ts,
+        "sleeve_id": sleeve_id,
         "mode": mode,
         "spot_price": round(float(spot_price or 0.0), 2),
         "ce_symbol": ce.get("symbol") or "",
@@ -104,8 +107,9 @@ def format_smart_strangle_telegram_report(row: dict[str, Any]) -> str:
     proxy_kb = float(row.get("proxy_bytes_used") or 0) / 1024.0
     is_ok = str(row.get("status", "")).upper() in {"EXECUTED", "DRY_RUN_OK"}
     icon = "✅" if is_ok else "🚨"
+    sleeve = str(row.get("sleeve_id") or "S2")
     return (
-        f"{icon} *DEMO DELTA BOT ({row.get('mode')}) — {row.get('status')}*\n"
+        f"{icon} *[{sleeve}] DEMO DELTA BOT ({row.get('mode')}) — {row.get('status')}*\n"
         f"🕒 IST: `{row.get('timestamp_ist')}`\n"
         f"📈 Spot: `${row.get('spot_price')}`\n"
         f"• *CE:* `{row.get('ce_symbol')}` | Lots: `{ce_lots:,}` (`{ce_lots * 0.001:.3f} BTC`)\n"

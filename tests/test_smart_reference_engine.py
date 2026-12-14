@@ -144,11 +144,11 @@ def test_audit_csv_and_telegram_report_formatting(tmp_path):
             "pe": {"stop_loss_order": {"stop_price": "280.0"}, "take_profit_order": {"stop_price": "70.0"}, "bracket_ok": True},
         },
     }
-    row = build_demo_audit_row(sample_report, "LIVE", 89000.0, 2048, "EXECUTED", timestamp_ist="2026-12-14T21:00:00+05:30")
+    row = build_demo_audit_row(sample_report, "LIVE", 89000.0, 2048, "EXECUTED", timestamp_ist="2026-12-14T21:00:00+05:30", sleeve_id="S1")
     csv_file = tmp_path / "demo_trade_audit.csv"
     append_demo_trade_audit_csv(csv_file, row)
     content = csv_file.read_text(encoding="utf-8")
-    assert "timestamp_ist,mode,spot_price,ce_symbol" in content
-    assert "C-BTC-96000-181226,1000,150.5,301.0,75.5,True" in content
+    assert "timestamp_ist,sleeve_id,mode,spot_price,ce_symbol" in content
+    assert ",S1,LIVE,89000.0,C-BTC-96000-181226,1000,150.5,301.0,75.5,True" in content
     msg = format_smart_strangle_telegram_report(row)
-    assert "1,000" in msg and "1.000 BTC" in msg and "2.00 KB" in msg and "Bracket200OK: `True`" in msg
+    assert "[S1]" in msg and "1,000" in msg and "1.000 BTC" in msg and "2.00 KB" in msg and "Bracket200OK: `True`" in msg

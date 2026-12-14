@@ -27,8 +27,14 @@ from services.order_manager import append_demo_trade_audit_csv, build_demo_audit
 from services.risk_guard import IST, log_bot_event
 
 
-def run_scheduler(once: bool = False, dry_run: bool = False) -> int:
-    load_env()
+def run_scheduler(
+    once: bool = False,
+    dry_run: bool = False,
+    sleeve_id: str = "S2",
+    env_file: str = ".env",
+) -> int:
+    env_path = env_file if os.path.isabs(env_file) else os.path.join(ROOT_DIR, env_file)
+    load_env(env_path, override=True)
     if dry_run:
         os.environ["DRY_RUN"] = "True"
 
@@ -82,9 +88,10 @@ def run_scheduler(once: bool = False, dry_run: bool = False) -> int:
                 0.0,
                 0,
                 f"ERROR: {str(exc)[:120]}",
+                sleeve_id=sleeve_id,
             )
             append_demo_trade_audit_csv(os.path.join(ROOT_DIR, "logs", "demo_trade_audit.csv"), audit_row)
-            TelegramNotifier().send_system_error(f"🚨 *DEMO DELTA SCHEDULER ERROR*\n`{str(exc)[:250]}`")
+            TelegramNotifier().send_system_error(f"🚨 *[{sleeve_id}] DEMO DELTA SCHEDULER ERROR*\n`{str(exc)[:250]}`")
             if once:
                 return 1
 
@@ -106,9 +113,20 @@ def main() -> int:
         action="store_true",
         help="Perform a single scheduler evaluation pass and exit immediately.",
     )
+    parser.add_argument(
+        "--sleeve",
+        default="S2",
+        choices=["S1", "S2", "S3", "S4"],
+        help="Execution sleeve identifier (S1-S4).",
+    )
+    parser.add_argument(
+        "--env-file",
+        default=".env",
+        help="Path to .env file (relative to project root or absolute).",
+    )
     args = parser.parse_args()
 
-    return run_scheduler(once=args.once, dry_run=args.dry_run)
+    return run_scheduler(once=args.once, dry_run=args.dry_run, sleeve_id=args.sleeve, env_file=args.env_file)
 
 
 if __name__ == "__main__":

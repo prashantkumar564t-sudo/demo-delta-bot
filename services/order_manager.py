@@ -1,12 +1,120 @@
 from __future__ import annotations
 
+import csv
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
 from typing import Any
 
 from config.settings import COST_TRAIL_MULTIPLIER, DRY_RUN, SL_MULTIPLIER, TARGET_LOTS
 from services.notifier import TelegramNotifier
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+AUDIT_CSV_COLUMNS = [
+    "timestamp_ist",
+    "mode",
+    "spot_price",
+    "ce_symbol",
+    "ce_filled_lots",
+    "ce_vwap_fill",
+    "ce_sl",
+    "ce_tp",
+    "ce_bracket_ok",
+    "pe_symbol",
+    "pe_filled_lots",
+    "pe_vwap_fill",
+    "pe_sl",
+    "pe_tp",
+    "pe_bracket_ok",
+    "fill_stages",
+    "proxy_bytes_used",
+    "status",
+]
+
+
+def _summarize_leg_stages(orders: list[dict[str, Any]]) -> str:
+    """Summarize filled quantity per execution stage for a leg."""
+    counts: dict[str, int] = {}
+    for o in orders or []:
+        st = str(o.get("stage") or "UNK")
+        counts[st] = counts.get(st, 0) + int(o.get("filled") or 0)
+    return ",".join(f"{k}:{v}" for k, v in counts.items()) if counts else "NONE"
+
+
+def build_demo_audit_row(
+    report: dict[str, Any] | None,
+    mode: str,
+    spot_price: float,
+    proxy_bytes_used: int,
+    status: str,
+    timestamp_ist: str | None = None,
+) -> dict[str, Any]:
+    """Build a structured 18-column audit row from execute_smart_strangle() output or failure."""
+    rep = report or {}
+    ce = rep.get("ce") or {}
+    pe = rep.get("pe") or {}
+    brackets = rep.get("brackets") or {}
+    ce_br = brackets.get("ce") or {}
+    pe_br = brackets.get("pe") or {}
+
+    ts = timestamp_ist or datetime.now(IST).isoformat()
+    ce_stages = _summarize_leg_stages(ce.get("orders") or [])
+    pe_stages = _summarize_leg_stages(pe.get("orders") or [])
+
+    return {
+        "timestamp_ist": ts,
+        "mode": mode,
+        "spot_price": round(float(spot_price or 0.0), 2),
+        "ce_symbol": ce.get("symbol") or "",
+        "ce_filled_lots": int(ce.get("filled_qty") or 0),
+        "ce_vwap_fill": float(ce.get("entry_price") or 0.0),
+        "ce_sl": (ce_br.get("stop_loss_order") or {}).get("stop_price") or "",
+        "ce_tp": (ce_br.get("take_profit_order") or {}).get("stop_price") or "",
+        "ce_bracket_ok": bool(ce_br.get("bracket_ok", False)),
+        "pe_symbol": pe.get("symbol") or "",
+        "pe_filled_lots": int(pe.get("filled_qty") or 0),
+        "pe_vwap_fill": float(pe.get("entry_price") or 0.0),
+        "pe_sl": (pe_br.get("stop_loss_order") or {}).get("stop_price") or "",
+        "pe_tp": (pe_br.get("take_profit_order") or {}).get("stop_price") or "",
+        "pe_bracket_ok": bool(pe_br.get("bracket_ok", False)),
+        "fill_stages": f"CE[{ce_stages}];PE[{pe_stages}]",
+        "proxy_bytes_used": int(proxy_bytes_used or 0),
+        "status": status,
+    }
+
+
+def append_demo_trade_audit_csv(csv_path: str | Path, row: dict[str, Any]) -> None:
+    """Append a structured audit row to logs/demo_trade_audit.csv."""
+    path = Path(csv_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not path.exists() or path.stat().st_size == 0
+    with path.open("a", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=AUDIT_CSV_COLUMNS)
+        if write_header:
+            writer.writeheader()
+        writer.writerow({k: row.get(k, "") for k in AUDIT_CSV_COLUMNS})
+
+
+def format_smart_strangle_telegram_report(row: dict[str, Any]) -> str:
+    """Format a complete Telegram Markdown trade/status report from an audit row."""
+    ce_lots = int(row.get("ce_filled_lots") or 0)
+    pe_lots = int(row.get("pe_filled_lots") or 0)
+    proxy_kb = float(row.get("proxy_bytes_used") or 0) / 1024.0
+    is_ok = str(row.get("status", "")).upper() in {"EXECUTED", "DRY_RUN_OK"}
+    icon = "✅" if is_ok else "🚨"
+    return (
+        f"{icon} *DEMO DELTA BOT ({row.get('mode')}) — {row.get('status')}*\n"
+        f"🕒 IST: `{row.get('timestamp_ist')}`\n"
+        f"📈 Spot: `${row.get('spot_price')}`\n"
+        f"• *CE:* `{row.get('ce_symbol')}` | Lots: `{ce_lots:,}` (`{ce_lots * 0.001:.3f} BTC`)\n"
+        f"  VWAP: `${row.get('ce_vwap_fill')}` | SL: `{row.get('ce_sl')}` | TP: `{row.get('ce_tp')}` | Bracket200OK: `{row.get('ce_bracket_ok')}`\n"
+        f"• *PE:* `{row.get('pe_symbol')}` | Lots: `{pe_lots:,}` (`{pe_lots * 0.001:.3f} BTC`)\n"
+        f"  VWAP: `${row.get('pe_vwap_fill')}` | SL: `{row.get('pe_sl')}` | TP: `{row.get('pe_tp')}` | Bracket200OK: `{row.get('pe_bracket_ok')}`\n"
+        f"• Stages: `{row.get('fill_stages')}`\n"
+        f"• Proxy Used: `{proxy_kb:.2f} KB` (`{row.get('proxy_bytes_used')} B`)"
+    )
 
 
 class OrderManager:
@@ -299,6 +407,238 @@ class OrderManager:
             self.notifier.send_message(warn_msg)
         print("==================================================")
 
+        return report
+
+    def _fetch_l2_snapshot(self, product_id: int) -> tuple[float, float, float, float]:
+        """Fetch (best_bid, best_ask, bid_size, ask_size) from public /v2/l2orderbook/{id}."""
+        resp = self.client.request("GET", f"/v2/l2orderbook/{int(product_id)}")
+        res = (resp or {}).get("result") or {}
+        buys = res.get("buy") or []
+        sells = res.get("sell") or []
+        bid = float(buys[0].get("price") or buys[0].get("limit_price") or 0.0) if buys else 0.0
+        bid_sz = float(buys[0].get("size") or 0.0) if buys else 0.0
+        ask = float(sells[0].get("price") or sells[0].get("limit_price") or 0.0) if sells else 0.0
+        ask_sz = float(sells[0].get("size") or 0.0) if sells else 0.0
+        return bid, ask, bid_sz, ask_sz
+
+    def wait_for_liquid_spread(
+        self,
+        product_id: int,
+        max_spread: float = 50.0,
+        timeout_sec: float = 300.0,
+        poll_sec: float = 5.0,
+        sleep_fn: Any = time.sleep,
+    ) -> tuple[bool, float, float, float]:
+        """Poll L2 orderbook every 5s up to 300s until spread <= $50/BTC and L1 depth > 0."""
+        elapsed = 0.0
+        while True:
+            bid, ask, bid_sz, ask_sz = self._fetch_l2_snapshot(product_id)
+            spread = ask - bid
+            if bid > 0.0 and ask >= bid and bid_sz > 0.0 and ask_sz > 0.0 and spread <= max_spread:
+                return True, bid, ask, min(bid_sz, ask_sz)
+            if elapsed >= timeout_sec:
+                return False, bid, ask, 0.0
+            step = min(poll_sec, timeout_sec - elapsed)
+            sleep_fn(step)
+            elapsed += step
+
+    @staticmethod
+    def compute_dynamic_slices(total_lots: int, min_l1_lots: float) -> list[int]:
+        """Compute dynamic L1 slices: safe_slice = min(rem, int(0.75 * min_l1_lots), 500)."""
+        if total_lots <= 0:
+            return []
+        cap = max(1, min(int(0.75 * min_l1_lots), 500)) if min_l1_lots >= 2.0 else min(total_lots, 500)
+        slices: list[int] = []
+        rem = int(total_lots)
+        while rem > 0:
+            s = min(rem, cap)
+            slices.append(s)
+            rem -= s
+        return slices
+
+    def _execute_two_stage_slice(
+        self,
+        product_id: int,
+        symbol: str,
+        side: str,
+        size: int,
+        tick_size: float,
+        post_only_wait_sec: float = 10.0,
+        sleep_fn: Any = time.sleep,
+    ) -> tuple[int, float, list[dict[str, Any]]]:
+        """Stage 1: post_only limit + edit_order re-peg; Stage 2: IOC + instant market_order top-up."""
+        fills: list[tuple[int, float]] = []
+        orders_meta: list[dict[str, Any]] = []
+        bid, ask, _, _ = self._fetch_l2_snapshot(product_id)
+        if self.dry_run:
+            px = bid if side == "sell" else ask
+            return size, px, [{"stage": "DRY_RUN", "symbol": symbol, "side": side, "filled": size, "avg_px": px}]
+
+        rem = int(size)
+        peg_px = self._round_to_tick_size((ask - tick_size) if side == "sell" else (bid + tick_size), tick_size)
+        if side == "sell" and peg_px <= bid:
+            peg_px = self._round_to_tick_size(bid + tick_size, tick_size)
+        if side == "buy" and peg_px >= ask:
+            peg_px = self._round_to_tick_size(max(tick_size, ask - tick_size), tick_size)
+
+        po_payload = {
+            "product_id": int(product_id),
+            "size": rem,
+            "side": side,
+            "order_type": "limit_order",
+            "limit_price": self._format_price(peg_px, tick_size),
+            "post_only": True,
+        }
+        po_resp = self.client.request("POST", "/v2/orders", payload=po_payload)
+        po_res = (po_resp or {}).get("result") or {}
+        po_id = po_res.get("id")
+        if po_id and po_res.get("state") in {"open", "pending"}:
+            sleep_fn(post_only_wait_sec / 2.0)
+            b2, a2, _, _ = self._fetch_l2_snapshot(product_id)
+            repeg = self._round_to_tick_size((a2 - tick_size) if side == "sell" else (b2 + tick_size), tick_size)
+            self.client.request(
+                "PUT", "/v2/orders",
+                payload={"id": int(po_id), "product_id": int(product_id), "limit_price": self._format_price(repeg, tick_size)},
+            )
+            sleep_fn(post_only_wait_sec / 2.0)
+            chk = (self.client.request("GET", f"/v2/orders/{po_id}") or {}).get("result") or {}
+            if chk.get("state") in {"open", "pending"}:
+                self.client.request("DELETE", "/v2/orders", payload={"id": int(po_id), "product_id": int(product_id)})
+                chk = (self.client.request("GET", f"/v2/orders/{po_id}") or {}).get("result") or chk
+            po_unfilled = int(chk.get("unfilled_size") if chk.get("unfilled_size") is not None else rem)
+            po_filled = max(0, rem - po_unfilled)
+            if po_filled > 0 and chk.get("average_fill_price") is not None:
+                fills.append((po_filled, float(chk["average_fill_price"])))
+                orders_meta.append({"stage": "POST_ONLY", "order_id": po_id, "filled": po_filled, "avg_px": float(chk["average_fill_price"])})
+            rem -= po_filled
+        elif po_res.get("state") in {"closed", "filled"}:
+            po_unfilled = int(po_res.get("unfilled_size") or 0)
+            po_filled = max(0, rem - po_unfilled)
+            if po_filled > 0 and po_res.get("average_fill_price") is not None:
+                fills.append((po_filled, float(po_res["average_fill_price"])))
+                orders_meta.append({"stage": "POST_ONLY", "order_id": po_id, "filled": po_filled, "avg_px": float(po_res["average_fill_price"])})
+            rem -= po_filled
+
+        if rem > 0:
+            b3, a3, _, _ = self._fetch_l2_snapshot(product_id)
+            ioc_px = self._format_price(self._round_to_tick_size(b3 if side == "sell" else a3, tick_size), tick_size)
+            ioc_resp = self.client.request(
+                "POST", "/v2/orders",
+                payload={"product_id": int(product_id), "size": rem, "side": side, "order_type": "limit_order", "time_in_force": "ioc", "limit_price": ioc_px},
+            )
+            ioc_res = (ioc_resp or {}).get("result") or {}
+            ioc_unfilled = int(ioc_res.get("unfilled_size") if ioc_res.get("unfilled_size") is not None else (rem if ioc_res.get("state") == "cancelled" else 0))
+            ioc_filled = max(0, rem - ioc_unfilled)
+            if ioc_filled > 0 and ioc_res.get("average_fill_price") is not None:
+                fills.append((ioc_filled, float(ioc_res["average_fill_price"])))
+                orders_meta.append({"stage": "IOC", "order_id": ioc_res.get("id"), "filled": ioc_filled, "avg_px": float(ioc_res["average_fill_price"])})
+            rem -= ioc_filled
+
+        if rem > 0:
+            mkt_resp = self.client.request(
+                "POST", "/v2/orders",
+                payload={"product_id": int(product_id), "size": rem, "side": side, "order_type": "market_order"},
+            )
+            mkt_res = (mkt_resp or {}).get("result") or {}
+            mkt_unfilled = int(mkt_res.get("unfilled_size") or 0)
+            mkt_filled = max(0, rem - mkt_unfilled)
+            if mkt_filled > 0 and mkt_res.get("average_fill_price") is not None:
+                fills.append((mkt_filled, float(mkt_res["average_fill_price"])))
+                orders_meta.append({"stage": "MKT_TOPUP", "order_id": mkt_res.get("id"), "filled": mkt_filled, "avg_px": float(mkt_res["average_fill_price"])})
+
+        tot_f = sum(q for q, _ in fills)
+        vwap = (sum(q * p for q, p in fills) / tot_f) if tot_f > 0 else 0.0
+        return tot_f, vwap, orders_meta
+
+    def execute_smart_strangle(
+        self,
+        ce_info: dict[str, Any],
+        pe_info: dict[str, Any],
+        size: int = 1,
+        tp_pct: float = 0.50,
+        cooldown_sec: float = 10.0,
+        sleep_fn: Any = time.sleep,
+    ) -> dict[str, Any]:
+        """Smart Reference Execution: Clock check, 300s spread guard, dynamic L1 slicing, and mark_price brackets."""
+        report: dict[str, Any] = {
+            "ce": {"product_id": ce_info["id"], "symbol": ce_info["symbol"]},
+            "pe": {"product_id": pe_info["id"], "symbol": pe_info["symbol"]},
+            "size": size,
+            "success": False,
+            "slices": [],
+            "brackets": {},
+        }
+        if not self.dry_run and hasattr(self.client, "check_clock_drift"):
+            self.client.check_clock_drift(5.0)
+
+        ok_ce, b_ce, a_ce, l1_ce = self.wait_for_liquid_spread(int(ce_info["id"]), sleep_fn=sleep_fn)
+        ok_pe, b_pe, a_pe, l1_pe = self.wait_for_liquid_spread(int(pe_info["id"]), sleep_fn=sleep_fn)
+        if not ok_ce or not ok_pe:
+            report["skip_reason"] = f"Illiquid spread > 300s (ce_ok={ok_ce}, pe_ok={ok_pe})"
+            return report
+        report["ce"]["ref_mid"] = round(0.5 * (b_ce + a_ce), 4)
+        report["pe"]["ref_mid"] = round(0.5 * (b_pe + a_pe), 4)
+
+        min_l1 = min(l1_ce, l1_pe)
+        slices = self.compute_dynamic_slices(size, min_l1)
+        report["slices"] = slices
+
+        ce_tick = float(ce_info.get("tick_size") or 0.1)
+        pe_tick = float(pe_info.get("tick_size") or 0.1)
+        ce_fills: list[tuple[int, float]] = []
+        pe_fills: list[tuple[int, float]] = []
+        ce_orders: list[dict[str, Any]] = []
+        pe_orders: list[dict[str, Any]] = []
+
+        for idx, sl_sz in enumerate(slices):
+            f_ce, v_ce, m_ce = self._execute_two_stage_slice(int(ce_info["id"]), ce_info["symbol"], "sell", sl_sz, ce_tick, sleep_fn=sleep_fn)
+            f_pe, v_pe, m_pe = self._execute_two_stage_slice(int(pe_info["id"]), pe_info["symbol"], "sell", sl_sz, pe_tick, sleep_fn=sleep_fn)
+            ce_orders.extend(m_ce)
+            pe_orders.extend(m_pe)
+            if f_ce > 0:
+                ce_fills.append((f_ce, v_ce))
+            if f_pe > 0:
+                pe_fills.append((f_pe, v_pe))
+            if idx < len(slices) - 1 and cooldown_sec > 0:
+                sleep_fn(0.05 if self.dry_run else cooldown_sec)
+
+        tot_ce = sum(q for q, _ in ce_fills)
+        tot_pe = sum(q for q, _ in pe_fills)
+        if tot_ce <= 0 or tot_ce != tot_pe:
+            report["error"] = f"Quantity parity mismatch: CE={tot_ce}, PE={tot_pe}"
+            return report
+
+        ce_vwap = sum(q * p for q, p in ce_fills) / tot_ce
+        pe_vwap = sum(q * p for q, p in pe_fills) / tot_pe
+        report["ce"]["entry_price"] = round(ce_vwap, 4)
+        report["pe"]["entry_price"] = round(pe_vwap, 4)
+        report["ce"]["filled_qty"] = tot_ce
+        report["pe"]["filled_qty"] = tot_pe
+        report["ce"]["orders"] = ce_orders
+        report["pe"]["orders"] = pe_orders
+
+        for leg_key, info, vwap, tick in [("ce", ce_info, ce_vwap, ce_tick), ("pe", pe_info, pe_vwap, pe_tick)]:
+            tp_trig = self._round_to_tick_size(max(tick, vwap * (1.0 - tp_pct)), tick)
+            tp_lmt = self._round_to_tick_size(tp_trig + tick, tick)
+            sl_trig = self._round_to_tick_size(vwap * self.sl_multiplier, tick)
+            br_payload = {
+                "product_id": int(info["id"]),
+                "product_symbol": info["symbol"],
+                "stop_loss_order": {"order_type": "market_order", "stop_price": self._format_price(sl_trig, tick)},
+                "take_profit_order": {
+                    "order_type": "limit_order",
+                    "stop_price": self._format_price(tp_trig, tick),
+                    "limit_price": self._format_price(tp_lmt, tick),
+                },
+                "bracket_stop_trigger_method": "mark_price",
+            }
+            br_ok = True
+            if not self.dry_run:
+                br_resp = self.client.request("POST", "/v2/orders/bracket", payload=br_payload)
+                br_ok = bool(br_resp and br_resp.get("success"))
+            report["brackets"][leg_key] = {**br_payload, "bracket_ok": br_ok}
+
+        report["success"] = True
         return report
 
     def _market_sell(self, product_id: int, size: int, leg_name: str, symbol: str) -> bool:

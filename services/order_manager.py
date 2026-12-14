@@ -554,6 +554,25 @@ class OrderManager:
         vwap = (sum(q * p for q, p in fills) / tot_f) if tot_f > 0 else 0.0
         return tot_f, vwap, orders_meta
 
+    def get_open_btc_option_positions(self) -> list[dict[str, Any]]:
+        """Query GET /v2/positions/margined and return non-zero C-BTC-* / P-BTC-* positions."""
+        req_fn = getattr(self.client, "request_private", None) or getattr(self.client, "request", None)
+        if not req_fn:
+            return []
+        resp = req_fn("GET", "/v2/positions/margined")
+        if not isinstance(resp, dict) or not resp.get("success"):
+            return []
+        rows = resp.get("result")
+        if not isinstance(rows, list):
+            return []
+        active: list[dict[str, Any]] = []
+        for pos in rows:
+            sym = str(pos.get("product_symbol") or "")
+            sz = int(float(pos.get("size") or 0))
+            if sym.startswith(("C-BTC-", "P-BTC-")) and sz != 0:
+                active.append({"product_symbol": sym, "size": sz})
+        return active
+
     def execute_smart_strangle(
         self,
         ce_info: dict[str, Any],
@@ -563,7 +582,7 @@ class OrderManager:
         cooldown_sec: float = 10.0,
         sleep_fn: Any = time.sleep,
     ) -> dict[str, Any]:
-        """Smart Reference Execution: Clock check, 300s spread guard, dynamic L1 slicing, and mark_price brackets."""
+        """Smart Reference Execution: Active-position guard, clock check, 300s spread guard, dynamic L1 slicing, and mark_price brackets."""
         report: dict[str, Any] = {
             "ce": {"product_id": ce_info["id"], "symbol": ce_info["symbol"]},
             "pe": {"product_id": pe_info["id"], "symbol": pe_info["symbol"]},
@@ -572,6 +591,14 @@ class OrderManager:
             "slices": [],
             "brackets": {},
         }
+        active_pos = self.get_open_btc_option_positions()
+        if active_pos:
+            summary = ", ".join(f"{p['product_symbol']}:{p['size']}" for p in active_pos)
+            report["status"] = "SKIPPED_ACTIVE_POSITION"
+            report["active_positions"] = active_pos
+            report["skip_reason"] = f"Active position already open ({summary})"
+            return report
+
         if not self.dry_run and hasattr(self.client, "check_clock_drift"):
             self.client.check_clock_drift(5.0)
 

@@ -152,3 +152,34 @@ def test_audit_csv_and_telegram_report_formatting(tmp_path):
     assert ",S1,LIVE,89000.0,C-BTC-96000-181226,1000,150.5,301.0,75.5,True" in content
     msg = format_smart_strangle_telegram_report(row)
     assert "[S1]" in msg and "1,000" in msg and "1.000 BTC" in msg and "2.00 KB" in msg and "Bracket200OK: `True`" in msg
+
+
+def test_active_position_skip_guard_prevents_stacking():
+    from services.order_manager import OrderManager
+
+    calls = []
+
+    class FakeClient:
+        def request(self, method, path, payload=None):
+            calls.append((method, path, payload))
+            if path == "/v2/positions/margined":
+                return {
+                    "success": True,
+                    "result": [
+                        {"product_symbol": "C-BTC-51000-010127", "size": -1000},
+                        {"product_symbol": "P-BTC-43000-010127", "size": -1000},
+                    ],
+                }
+            raise AssertionError(f"Unexpected order/l2 call {method} {path}")
+
+    mgr = OrderManager(FakeClient(), sl_multiplier=2.0, dry_run=False)
+    rep = mgr.execute_smart_strangle(
+        {"id": 101, "symbol": "C-BTC-51000-010127", "tick_size": 0.5},
+        {"id": 102, "symbol": "P-BTC-43000-010127", "tick_size": 0.5},
+        size=1000,
+        sleep_fn=lambda _s: None,
+    )
+    assert rep["success"] is False
+    assert rep["status"] == "SKIPPED_ACTIVE_POSITION"
+    assert len(rep["active_positions"]) == 2
+    assert calls == [("GET", "/v2/positions/margined", None)]

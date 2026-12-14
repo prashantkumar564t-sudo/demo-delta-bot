@@ -9,6 +9,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 
@@ -55,6 +56,33 @@ class DeltaApiClient:
         else:
             self.proxy_opener = self.direct_opener
             self.has_proxy = False
+        self.proxy_bytes_used = 0
+
+    def check_clock_drift(self, max_drift_sec: float = 5.0) -> float:
+        """Verify local clock drift (< max_drift_sec) against uncached GET /v2/tickers/BTCUSD Date header."""
+        cache_buster = int(time.time() * 1000)
+        req = urllib.request.Request(
+            f"{self.base_url}/v2/tickers/BTCUSD?_t={cache_buster}",
+            headers={"User-Agent": "DeltaStrangleBot/1.0", "Cache-Control": "no-cache"},
+            method="GET",
+        )
+        t_local = time.time()
+        try:
+            with self.direct_opener.open(req, timeout=10) as resp:
+                date_hdr = resp.headers.get("Date")
+                age_sec = float(resp.headers.get("Age", 0) or 0)
+        except urllib.error.HTTPError as e:
+            date_hdr = e.headers.get("Date") if e.headers else None
+            age_sec = float(e.headers.get("Age", 0) or 0) if e.headers else 0.0
+            if not date_hdr:
+                raise
+        if not date_hdr:
+            return 0.0
+        server_ts = parsedate_to_datetime(date_hdr).timestamp() + age_sec
+        drift = abs(t_local - server_ts)
+        if drift >= max_drift_sec:
+            raise RuntimeError(f"System clock drift {drift:.2f}s >= {max_drift_sec}s limit.")
+        return drift
 
     def _generate_signature(self, method: str, timestamp: str, path: str, query_string: str, payload_str: str) -> str:
         # Signature: method + timestamp + path + query_string + payload
@@ -153,13 +181,25 @@ class DeltaApiClient:
 
             try:
                 with self.proxy_opener.open(req, timeout=15) as response:
-                    raw = response.read().decode("utf-8")
-                    return json.loads(raw)
+                    raw_bytes = response.read()
+                    if self.has_proxy:
+                        self.proxy_bytes_used += len(raw_bytes) + len(payload_str) + 450
+                    return json.loads(raw_bytes.decode("utf-8"))
             except urllib.error.HTTPError as e:
                 err_body = e.read().decode("utf-8", errors="replace")
                 # Retry on rate limit (429) or transient gateway errors (502, 503, 504)
                 if e.code in (429, 502, 503, 504) and attempt < max_retries:
-                    time.sleep(retry_delay * attempt)
+                    wait_sec = retry_delay * attempt
+                    if e.code == 429:
+                        reset_hdr = e.headers.get("X-RATE-LIMIT-RESET") if e.headers else None
+                        if reset_hdr:
+                            try:
+                                val = float(reset_hdr)
+                                target_ts = val / 1000.0 if val > 1e12 else val
+                                wait_sec = max(0.5, min(target_ts - time.time(), 15.0))
+                            except ValueError:
+                                pass
+                    time.sleep(wait_sec)
                     continue
                 try:
                     return json.loads(err_body)

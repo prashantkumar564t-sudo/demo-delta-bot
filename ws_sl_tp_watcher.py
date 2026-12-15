@@ -88,6 +88,7 @@ class StdlibWebSocketClient:
         self.proxy_user = proxy_user.strip()
         self.proxy_pass = proxy_pass.strip()
         self.sock: ssl.SSLSocket | None = None
+        self.last_rx_ts: float = time.monotonic()
 
     def connect(self) -> None:
         if self.proxy_host and self.proxy_port > 0:
@@ -131,6 +132,7 @@ class StdlibWebSocketClient:
         status_line = buf.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
         if "101" not in status_line:
             raise ConnectionError(f"WebSocket upgrade failed: {status_line}")
+        self.last_rx_ts = time.monotonic()
 
     def _recv_exact(self, n: int) -> bytes:
         assert self.sock is not None
@@ -181,6 +183,7 @@ class StdlibWebSocketClient:
                 data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
             if opcode == 0x8:
                 raise ConnectionError("WebSocket closed by server")
+            self.last_rx_ts = time.monotonic()
             if opcode == 0x9:
                 self._send_frame(0xA, data)
                 continue
@@ -292,6 +295,23 @@ def handle_order_event(
     return {"reason": reason, "remaining": rem_desc}
 
 
+def _resolve_heartbeat_path() -> Path:
+    termux_data = Path.home() / "server/data"
+    if termux_data.exists():
+        return termux_data / "ws_heartbeat.txt"
+    return ROOT_DIR / "data/ws_heartbeat.txt"
+
+
+def write_heartbeat_atomic(hb_path: Path, active_subs: list[str], now_epoch: float | None = None) -> None:
+    """Atomically write epoch timestamp & active sub-accounts to ws_heartbeat.txt."""
+    hb_path.parent.mkdir(parents=True, exist_ok=True)
+    ts = now_epoch if now_epoch is not None else time.time()
+    ist_str = datetime.datetime.fromtimestamp(ts, IST).isoformat()
+    tmp_path = hb_path.with_suffix(".tmp")
+    tmp_path.write_text(f"{int(ts)}|{ist_str}|{','.join(sorted(active_subs))}\n", encoding="utf-8")
+    os.replace(tmp_path, hb_path)
+
+
 def watch_subaccount(
     sub_label: str,
     env_path: Path,
@@ -299,6 +319,8 @@ def watch_subaccount(
     log: logging.Logger,
     stop_event: threading.Event,
     dry_run: bool = False,
+    rx_tracker: dict[str, float] | None = None,
+    rx_lock: threading.Lock | None = None,
 ) -> None:
     kv = parse_env_file(env_path)
     api_key = kv.get("DELTA_API_KEY", "")
@@ -337,13 +359,23 @@ def watch_subaccount(
             authed = False
             last_ping = time.monotonic()
             while not stop_event.is_set():
+                if (time.monotonic() - ws.last_rx_ts) > 60.0:
+                    raise TimeoutError("Frozen WebSocket: no frame/pong received for > 60s")
                 if (time.monotonic() - last_ping) >= 20.0:
                     ws.send_ping()
                     last_ping = time.monotonic()
                 try:
                     msg = ws.recv_json()
                 except TimeoutError:
+                    if (time.monotonic() - ws.last_rx_ts) > 60.0:
+                        raise TimeoutError("Frozen WebSocket: recv timeout & > 60s since last RX")
+                    if authed and rx_tracker is not None and rx_lock is not None:
+                        with rx_lock:
+                            rx_tracker[sub_label] = time.time() - (time.monotonic() - ws.last_rx_ts)
                     continue
+                if authed and rx_tracker is not None and rx_lock is not None:
+                    with rx_lock:
+                        rx_tracker[sub_label] = time.time()
                 if not msg:
                     continue
                 mtype = str(msg.get("type") or "")
@@ -403,29 +435,41 @@ def main() -> int:
         log.addHandler(sh)
 
     dedup = OrderDedupStore(_resolve_db_path())
+    hb_path = _resolve_heartbeat_path()
+    rx_tracker: dict[str, float] = {}
+    rx_lock = threading.Lock()
     stop_event = threading.Event()
     threads = [
         threading.Thread(
             target=watch_subaccount,
-            args=("S1/S3 (teststrategy123)", ROOT_DIR / ".env.sub123", dedup, log, stop_event, args.dry_run),
+            args=("S1/S3 (teststrategy123)", ROOT_DIR / ".env.sub123", dedup, log, stop_event, args.dry_run, rx_tracker, rx_lock),
             daemon=True,
         ),
         threading.Thread(
             target=watch_subaccount,
-            args=("S2/S4 (teststrategy345)", ROOT_DIR / ".env", dedup, log, stop_event, args.dry_run),
+            args=("S2/S4 (teststrategy345)", ROOT_DIR / ".env", dedup, log, stop_event, args.dry_run, rx_tracker, rx_lock),
             daemon=True,
         ),
     ]
     for t in threads:
         t.start()
 
+    last_hb_write = 0.0
     try:
-        if args.duration > 0:
-            time.sleep(args.duration)
-            stop_event.set()
-        else:
-            while not stop_event.is_set():
-                time.sleep(1.0)
+        t_start = time.monotonic()
+        while not stop_event.is_set():
+            if args.duration > 0 and (time.monotonic() - t_start) >= args.duration:
+                stop_event.set()
+                break
+            now_m = time.monotonic()
+            if (now_m - last_hb_write) >= 15.0:
+                now_e = time.time()
+                with rx_lock:
+                    fresh = [k for k, v in rx_tracker.items() if (now_e - v) < 60.0]
+                if fresh and not args.dry_run:
+                    write_heartbeat_atomic(hb_path, fresh, now_e)
+                last_hb_write = now_m
+            time.sleep(1.0)
     except KeyboardInterrupt:
         stop_event.set()
     for t in threads:

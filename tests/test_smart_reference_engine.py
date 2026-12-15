@@ -227,3 +227,10 @@ def test_cost_trail_095_buffer_guard_and_ws_dedup(tmp_path):
     dedup = OrderDedupStore(tmp_path / "ws.db")
     assert dedup.mark_if_new("ord1", "S1/S3", "C-BTC-48800", "STOP-LOSS HIT") is True
     assert dedup.mark_if_new("ord1", "S1/S3", "C-BTC-48800", "STOP-LOSS HIT") is False
+
+    from ws_sl_tp_watcher import write_heartbeat_atomic
+
+    hb = tmp_path / "ws_heartbeat.txt"
+    write_heartbeat_atomic(hb, ["S1/S3", "S2/S4"], now_epoch=1797360000.0)
+    txt = hb.read_text(encoding="utf-8")
+    assert txt.startswith("1797360000|") and "S1/S3,S2/S4" in txt

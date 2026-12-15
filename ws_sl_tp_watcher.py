@@ -66,17 +66,49 @@ def _resolve_db_path() -> Path:
 
 
 class StdlibWebSocketClient:
-    """Minimal RFC 6455 TLS WebSocket client using Python stdlib only."""
+    """Minimal RFC 6455 TLS WebSocket client using Python stdlib only (with optional HTTP CONNECT proxy)."""
 
-    def __init__(self, host: str = DEFAULT_WS_HOST, port: int = DEFAULT_WS_PORT, path: str = "/", timeout: float = 20.0):
+    def __init__(
+        self,
+        host: str = DEFAULT_WS_HOST,
+        port: int = DEFAULT_WS_PORT,
+        path: str = "/",
+        timeout: float = 20.0,
+        proxy_host: str = "",
+        proxy_port: int = 0,
+        proxy_user: str = "",
+        proxy_pass: str = "",
+    ):
         self.host = host
         self.port = port
         self.path = path
         self.timeout = timeout
+        self.proxy_host = proxy_host.strip()
+        self.proxy_port = int(proxy_port or 0)
+        self.proxy_user = proxy_user.strip()
+        self.proxy_pass = proxy_pass.strip()
         self.sock: ssl.SSLSocket | None = None
 
     def connect(self) -> None:
-        raw = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        if self.proxy_host and self.proxy_port > 0:
+            raw = socket.create_connection((self.proxy_host, self.proxy_port), timeout=self.timeout)
+            connect_req = f"CONNECT {self.host}:{self.port} HTTP/1.1\r\nHost: {self.host}:{self.port}\r\n"
+            if self.proxy_user and self.proxy_pass:
+                creds = base64.b64encode(f"{self.proxy_user}:{self.proxy_pass}".encode()).decode("ascii")
+                connect_req += f"Proxy-Authorization: Basic {creds}\r\n"
+            connect_req += "\r\n"
+            raw.sendall(connect_req.encode("ascii"))
+            t_buf = b""
+            while b"\r\n\r\n" not in t_buf:
+                chunk = raw.recv(4096)
+                if not chunk:
+                    raise ConnectionError("Proxy CONNECT tunnel closed prematurely")
+                t_buf += chunk
+            first_line = t_buf.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+            if "200" not in first_line:
+                raise ConnectionError(f"Proxy CONNECT failed: {first_line}")
+        else:
+            raw = socket.create_connection((self.host, self.port), timeout=self.timeout)
         ctx = ssl.create_default_context()
         self.sock = ctx.wrap_socket(raw, server_hostname=self.host)
         self.sock.settimeout(self.timeout)
@@ -286,8 +318,19 @@ def watch_subaccount(
     )
 
     backoff = 2.0
+    p_host = kv.get("PROXY_HOST", "").strip()
+    p_port = int(kv.get("PROXY_PORT") or 0)
+    p_user = kv.get("PROXY_USER", "").strip()
+    p_pass = kv.get("PROXY_PASS", "").strip()
     while not stop_event.is_set():
-        ws = StdlibWebSocketClient(DEFAULT_WS_HOST, DEFAULT_WS_PORT)
+        ws = StdlibWebSocketClient(
+            DEFAULT_WS_HOST,
+            DEFAULT_WS_PORT,
+            proxy_host=p_host,
+            proxy_port=p_port,
+            proxy_user=p_user,
+            proxy_pass=p_pass,
+        )
         try:
             ws.connect()
             ws.send_json(build_ws_auth_payload(api_key, api_secret))

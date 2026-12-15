@@ -183,3 +183,47 @@ def test_active_position_skip_guard_prevents_stacking():
     assert rep["status"] == "SKIPPED_ACTIVE_POSITION"
     assert len(rep["active_positions"]) == 2
     assert calls == [("GET", "/v2/positions/margined", None)]
+
+
+def test_cost_trail_095_buffer_guard_and_ws_dedup(tmp_path):
+    from config.settings import COST_TRAIL_MULTIPLIER
+    from services.order_manager import OrderManager
+    from ws_sl_tp_watcher import OrderDedupStore, build_ws_auth_payload
+
+    assert abs(COST_TRAIL_MULTIPLIER - 0.95) < 1e-9
+
+    class FakeClient:
+        def __init__(self):
+            self.calls = []
+
+        def request(self, method, path, payload=None):
+            self.calls.append((method, path, payload))
+            if method == "POST" and path == "/v2/orders/bracket":
+                return {"success": True, "result": {"id": 999, "stop_loss_order": {"id": 999}}}
+            return {"success": True, "result": []}
+
+    fc = FakeClient()
+    mgr = OrderManager(fc, cost_trail_multiplier=0.95, dry_run=False)
+    mgr.notifier = type("N", (), {"send_message": lambda *a, **k: True})()
+
+    # Entry = 1000 -> new SL = 950 -> 0.98*950 = 931. If mark=940 (>=931), must skip!
+    skip_res = mgr.trail_surviving_leg_to_cost(
+        "CE", {"id": 102, "symbol": "P-BTC-41000", "tick_size": 0.5}, 1000.0, current_mark_price=940.0
+    )
+    assert skip_res["success"] is False
+    assert skip_res["skipped_reason"] == "MARK_PRICE_ABOVE_SAFE_BUFFER"
+    assert fc.calls == []
+
+    # If mark=800 (<931), must place new 950.0 SL bracket
+    ok_res = mgr.trail_surviving_leg_to_cost(
+        "CE", {"id": 102, "symbol": "P-BTC-41000", "tick_size": 0.5}, 1000.0, current_mark_price=800.0
+    )
+    assert ok_res["success"] is True
+    assert ok_res["cost_sl_trigger"] == 950.0
+
+    # WS auth + SQLite dedup
+    auth = build_ws_auth_payload("k", "s", timestamp="1700000000")
+    assert auth["type"] == "key-auth" and len(auth["payload"]["signature"]) == 64
+    dedup = OrderDedupStore(tmp_path / "ws.db")
+    assert dedup.mark_if_new("ord1", "S1/S3", "C-BTC-48800", "STOP-LOSS HIT") is True
+    assert dedup.mark_if_new("ord1", "S1/S3", "C-BTC-48800", "STOP-LOSS HIT") is False

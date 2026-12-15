@@ -979,20 +979,47 @@ class OrderManager:
         old_sl_order_id: int | None = None,
         tick_size: float = 0.1,
         stopped_leg_info: dict[str, Any] | None = None,
+        current_mark_price: float | None = None,
     ) -> dict[str, Any]:
         """
-        Combo A Cost-to-Cost Trail:
-        The instant either leg triggers its 100% SL, the surviving leg's SL is moved to entry cost (1.00x entry_price).
-        1. Cancels old SL bracket/stop order if provided or open.
-        2. Places new pure stop-loss bracket at surviving_entry_price.
-        3. Sends Telegram notification.
+        Combo A Cost-to-Cost / 0.95x Profit-Lock Trail:
+        The instant either leg triggers its SL, the surviving leg's SL is moved to entry * cost_trail_multiplier (0.95x).
+        1. Verifies current_mark_price < new_sl_price * 0.98 before modifying brackets.
+        2. Cancels old SL bracket/stop order if provided or open.
+        3. Places new pure stop-loss bracket at cost_sl_trigger.
+        4. Sends Telegram notification.
         """
         surviving_pid = int(surviving_leg_info.get("product_id") or surviving_leg_info.get("id", 0))
         surviving_sym = surviving_leg_info.get("symbol", f"ID_{surviving_pid}")
         surviving_tick = float(surviving_leg_info.get("tick_size") or tick_size)
 
         cost_sl_trigger = self._round_to_tick_size(surviving_entry_price * self.cost_trail_multiplier, surviving_tick)
-        print(f"\n[COMBO A TRAIL] Moving surviving leg {surviving_sym} SL to entry cost: {cost_sl_trigger} USD...")
+        mark_px = current_mark_price
+        if mark_px is None and surviving_pid:
+            try:
+                pos_list = self._get_open_positions()
+                pos_row = self._find_position(pos_list, surviving_pid)
+                if pos_row and pos_row.get("mark_price") is not None:
+                    mark_px = float(pos_row["mark_price"])
+            except Exception:
+                mark_px = None
+
+        if mark_px is not None and mark_px > 0 and mark_px >= (cost_sl_trigger * 0.98):
+            print(
+                f"[COMBO A TRAIL SKIP] {surviving_sym} mark={mark_px:.4f} >= 0.98 * new_SL ({cost_sl_trigger * 0.98:.4f}); keeping old bracket."
+            )
+            return {
+                "success": False,
+                "skipped_reason": "MARK_PRICE_ABOVE_SAFE_BUFFER",
+                "stopped_leg": stopped_leg_name,
+                "surviving_symbol": surviving_sym,
+                "surviving_product_id": surviving_pid,
+                "current_mark_price": mark_px,
+                "cost_sl_trigger": cost_sl_trigger,
+                "new_sl_order_id": None,
+            }
+
+        print(f"\n[COMBO A TRAIL] Moving surviving leg {surviving_sym} SL to profit-lock: {cost_sl_trigger} USD...")
 
         # 1. Cancel previous SL order
         if old_sl_order_id:

@@ -60,15 +60,16 @@ ACTIVE_PROXY = setup_proxy()
 API_KEY = os.getenv("DELTA_API_KEY", "")
 API_SECRET = os.getenv("DELTA_API_SECRET", "")
 BASE_URL = os.getenv("DELTA_BASE_URL", "https://cdn-ind.testnet.deltaex.org")
-TARGET_LOTS = int(os.getenv("TARGET_LOTS", os.getenv("LOT_SIZE", "1000")))
-MIN_TRADEABLE_LOTS = int(os.getenv("MIN_TRADEABLE_LOTS", "100"))
+MAX_LOTS = int(os.getenv("MAX_LOTS", "1000"))
+TARGET_LOTS = min(int(os.getenv("TARGET_LOTS", os.getenv("LOT_SIZE", "1"))), MAX_LOTS)
+MIN_TRADEABLE_LOTS = int(os.getenv("MIN_TRADEABLE_LOTS", "1"))
 LOT_SIZE = TARGET_LOTS
 DEFAULT_LEVERAGE = int(os.getenv("DEFAULT_LEVERAGE", "40"))
 DRY_RUN = os.getenv("DRY_RUN", "False").lower() in ("true", "1", "yes")
 
 # Combo A Stop-Loss & Risk Management Parameters
 SL_MULTIPLIER = float(os.getenv("SL_MULTIPLIER", "2.00"))
-COST_TRAIL_MULTIPLIER = float(os.getenv("COST_TRAIL_MULTIPLIER", "1.00"))
+COST_TRAIL_MULTIPLIER = float(os.getenv("COST_TRAIL_MULTIPLIER", "0.95"))
 HARD_KILL_SWITCH_USD = float(os.getenv("HARD_KILL_SWITCH_USD", "1185.00"))
 
 # Entry Timing & Liquidity Guard Parameters
